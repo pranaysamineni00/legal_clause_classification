@@ -303,3 +303,130 @@ def train_bert_cuad(
         val_logits=val_logits,
         val_labels=val_labels,
     )
+
+
+def train_bert_ledgar_cuad(
+    ledgar_dataset: Any,
+    train_dataset: MultiLabelChunkDataset,
+    val_dataset: MultiLabelChunkDataset,
+    train_examples: list[dict],
+    model_name: str,
+    tokenizer: Any,
+    id_to_clause: dict[int, str],
+    ledgar_epochs: int = 3,
+    ledgar_max_batches: int | None = None,
+    cuad_epochs: int = 3,
+    cuad_max_train_batches: int | None = None,
+    cuad_max_val_batches: int | None = None,
+    batch_size: int = 8,
+    learning_rate: float = 2e-5,
+    device: torch.device | None = None,
+) -> ModelArtifacts:
+    """Two-phase training: (1) fine-tune on LEDGAR multi-class, (2) transfer to CUAD multi-label.
+
+    Phase 1 uses LEDGAR labels to warm the model on legal language.
+    Phase 2 strips the LEDGAR classification head, attaches a new multi-label head,
+    and fine-tunes on CUAD using the shared _run_training_loop.
+    """
+    from torch.utils.data import Dataset as TorchDataset, DataLoader as TorchDataLoader
+    from transformers import AutoTokenizer as AT
+
+    device = device or choose_device()
+
+    # ── Phase 1: LEDGAR fine-tuning ───────────────────────────────────────────
+    print("Phase 1: domain-adapting on LEDGAR...")
+    ledgar_train = ledgar_dataset["train"]
+    n_ledgar_labels = ledgar_train.features["label"].num_classes
+
+    ledgar_tokenizer = AT.from_pretrained(model_name, use_fast=True)
+    ledgar_model = AutoModelForSequenceClassification.from_pretrained(
+        model_name, num_labels=n_ledgar_labels,
+    ).to(device)
+
+    def _tokenize_ledgar(batch: dict) -> dict:
+        return ledgar_tokenizer(
+            batch["text"], truncation=True, padding="max_length", max_length=512
+        )
+
+    ledgar_tok = ledgar_train.map(_tokenize_ledgar, batched=True)
+    ledgar_tok.set_format(type="torch", columns=["input_ids", "attention_mask", "label"])
+
+    class _LedgarDataset(TorchDataset):
+        def __init__(self, hf_ds):
+            self.ds = hf_ds
+        def __len__(self):
+            return len(self.ds)
+        def __getitem__(self, i):
+            item = self.ds[i]
+            return {
+                "input_ids":      item["input_ids"],
+                "attention_mask": item["attention_mask"],
+                "labels":         item["label"],
+            }
+
+    ledgar_loader = TorchDataLoader(
+        _LedgarDataset(ledgar_tok), batch_size=batch_size, shuffle=True
+    )
+    optimizer_p1 = torch.optim.AdamW(ledgar_model.parameters(), lr=learning_rate)
+    ce_loss = torch.nn.CrossEntropyLoss()
+
+    for epoch in range(1, ledgar_epochs + 1):
+        ledgar_model.train()
+        total_loss, seen = 0.0, 0
+        for bi, batch in enumerate(ledgar_loader):
+            if ledgar_max_batches is not None and bi >= ledgar_max_batches:
+                break
+            labels = batch["labels"].to(device)
+            inputs = {k: v.to(device) for k, v in batch.items() if k != "labels"}
+            optimizer_p1.zero_grad(set_to_none=True)
+            logits = ledgar_model(**inputs).logits
+            loss = ce_loss(logits, labels)
+            loss.backward()
+            optimizer_p1.step()
+            total_loss += float(loss.item())
+            seen += 1
+        print(f"  LEDGAR epoch {epoch}: loss={total_loss / max(1, seen):.4f}")
+
+    # ── Phase 2: transfer backbone to CUAD ───────────────────────────────────
+    print("Phase 2: transferring backbone to CUAD multi-label task...")
+    # Extract backbone weights: everything except classifier / pre_classifier heads
+    backbone_state = {
+        k: v for k, v in ledgar_model.state_dict().items()
+        if not k.startswith("classifier") and not k.startswith("pre_classifier")
+    }
+
+    label2id = {v: k for k, v in id_to_clause.items()}
+    cuad_model = AutoModelForSequenceClassification.from_pretrained(
+        model_name,
+        num_labels=len(id_to_clause),
+        id2label=id_to_clause,
+        label2id=label2id,
+        problem_type="multi_label_classification",
+        ignore_mismatched_sizes=True,
+    )
+    missing, unexpected = cuad_model.load_state_dict(backbone_state, strict=False)
+    print(f"  Transferred {len(backbone_state)} layers; "
+          f"missing={len(missing)}, unexpected={len(unexpected)}")
+    cuad_model = cuad_model.to(device)
+
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    val_loader   = DataLoader(val_dataset,   batch_size=batch_size, shuffle=False)
+
+    model, history, best_t, metrics, val_logits, val_labels = _run_training_loop(
+        cuad_model, train_loader, val_loader, train_examples, device,
+        cuad_epochs, learning_rate, 0.01, 0.1,
+        cuad_max_train_batches, cuad_max_val_batches,
+    )
+
+    print(f"BERT (LEDGAR→CUAD) → val micro_F1={metrics['micro_f1']:.4f}, threshold={best_t:.2f}")
+    return ModelArtifacts(
+        model_name="BERT (LEDGAR→CUAD)",
+        model=model,
+        tokenizer=tokenizer,
+        best_threshold=best_t,
+        val_metrics=metrics,
+        history=history,
+        id_to_clause=id_to_clause,
+        val_logits=val_logits,
+        val_labels=val_labels,
+    )
