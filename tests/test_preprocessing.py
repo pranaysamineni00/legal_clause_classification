@@ -2,6 +2,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from preprocessing import filter_clauses
+
 # ── helpers ──────────────────────────────────────────────────────────────────
 
 def _make_cuad_df():
@@ -24,7 +26,6 @@ def _make_cuad_df():
 
 
 def test_filter_clauses_drops_below_threshold():
-    from preprocessing import filter_clauses
     df = _make_cuad_df()
     filtered, excluded = filter_clauses(df, min_positives=5)
     assert "Rare Clause" in excluded
@@ -32,7 +33,6 @@ def test_filter_clauses_drops_below_threshold():
 
 
 def test_filter_clauses_keeps_above_threshold():
-    from preprocessing import filter_clauses
     df = _make_cuad_df()
     filtered, excluded = filter_clauses(df, min_positives=5)
     assert "Governing Law" in filtered["clause_type"].values
@@ -40,7 +40,6 @@ def test_filter_clauses_keeps_above_threshold():
 
 
 def test_filter_clauses_excluded_is_dict_with_counts():
-    from preprocessing import filter_clauses
     df = _make_cuad_df()
     _, excluded = filter_clauses(df, min_positives=5)
     assert isinstance(excluded, dict)

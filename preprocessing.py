@@ -7,10 +7,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
-import torch
-from sklearn.model_selection import train_test_split
-from torch.utils.data import Dataset
-from transformers import AutoTokenizer
 
 
 # ── Clause filtering ──────────────────────────────────────────────────────────
@@ -51,7 +47,7 @@ def filter_clauses(
     return filtered, excluded
 
 
-def plot_clause_frequency(cuad_df: pd.DataFrame, save_path: str | None = None) -> None:
+def plot_clause_frequency(cuad_df: pd.DataFrame, save_path: str | None = None) -> pd.DataFrame:
     """Bar chart: positive rate per clause type, sorted descending."""
     summary = (
         cuad_df.groupby("clause_type")["has_answer"]
