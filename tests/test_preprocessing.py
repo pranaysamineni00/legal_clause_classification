@@ -1,7 +1,7 @@
 import pytest
 import pandas as pd
 
-from preprocessing import filter_clauses, build_chunk_examples, build_contract_records, split_contract_records
+from preprocessing import filter_clauses, build_chunk_examples, build_contract_records, split_contract_records, compute_sample_weights, compute_pos_weight, aggregate_contract_predictions
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -88,3 +88,42 @@ def test_split_contract_records_raises_on_bad_sizes():
     from preprocessing import split_contract_records
     with pytest.raises(ValueError):
         split_contract_records([], train_size=0.8, val_size=0.1, test_size=0.5)
+
+
+def test_compute_sample_weights_all_negative_gets_low_weight():
+    examples = [
+        {"labels": [0.0, 0.0, 0.0]},  # all-negative
+        {"labels": [1.0, 0.0, 0.0]},  # has positive
+        {"labels": [0.0, 1.0, 0.0]},  # has positive
+    ]
+    weights = compute_sample_weights(examples, negative_weight=0.1)
+    assert weights[0] == pytest.approx(0.1)
+    assert weights[1] == pytest.approx(1.0)
+    assert weights[2] == pytest.approx(1.0)
+
+
+def test_compute_pos_weight_shape_and_values():
+    # 4 examples, 2 labels: label 0 has 1 positive, label 1 has 3 positives
+    examples = [
+        {"labels": [1.0, 1.0]},
+        {"labels": [0.0, 1.0]},
+        {"labels": [0.0, 1.0]},
+        {"labels": [0.0, 0.0]},
+    ]
+    weights = compute_pos_weight(examples)
+    assert weights.shape == (2,)
+    # label 0: 3 neg / 1 pos = 3.0
+    assert float(weights[0]) == pytest.approx(3.0)
+    # label 1: 1 neg / 3 pos = 1/3
+    assert float(weights[1]) == pytest.approx(1.0 / 3.0, rel=1e-3)
+
+
+def test_aggregate_contract_predictions_takes_max():
+    chunk_df = pd.DataFrame([
+        {"contract_title": "C1", "clause_type": "Governing Law", "score": 0.3, "chunk_index": 0},
+        {"contract_title": "C1", "clause_type": "Governing Law", "score": 0.9, "chunk_index": 1},
+        {"contract_title": "C1", "clause_type": "Non-Compete",   "score": 0.2, "chunk_index": 0},
+    ])
+    result = aggregate_contract_predictions(chunk_df)
+    assert result.loc[result["clause_type"] == "Governing Law", "max_score"].iloc[0] == pytest.approx(0.9)
+    assert result.loc[result["clause_type"] == "Non-Compete",   "max_score"].iloc[0] == pytest.approx(0.2)

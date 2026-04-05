@@ -205,3 +205,86 @@ class MultiLabelChunkDataset(Dataset):
         if "token_type_ids" in ex:
             item["token_type_ids"] = torch.tensor(ex["token_type_ids"], dtype=torch.long)
         return item
+
+
+# ── Sample & class weights ────────────────────────────────────────────────────
+
+def compute_sample_weights(
+    chunk_examples: list[dict[str, Any]],
+    negative_weight: float = 0.1,
+) -> list[float]:
+    """Per-sample loss weights: all-negative chunks get negative_weight, others get 1.0.
+
+    This is the feature-level downweighting from the CUAD paper — reduces the
+    outsized influence of the majority all-negative chunks during training.
+    """
+    weights = []
+    for ex in chunk_examples:
+        is_all_negative = all(l == 0.0 for l in ex["labels"])
+        weights.append(negative_weight if is_all_negative else 1.0)
+    return weights
+
+
+def compute_pos_weight(chunk_examples: list[dict[str, Any]]) -> torch.Tensor:
+    """Per-label pos_weight tensor for BCEWithLogitsLoss: neg_count / pos_count.
+
+    Tells the loss function to penalise missed positives more heavily for rare labels.
+    """
+    label_matrix = np.asarray([ex["labels"] for ex in chunk_examples], dtype=np.float32)
+    positive_counts = label_matrix.sum(axis=0)
+    negative_counts = len(label_matrix) - positive_counts
+    weights = np.where(positive_counts > 0, negative_counts / np.maximum(positive_counts, 1.0), 1.0)
+    return torch.tensor(weights, dtype=torch.float32)
+
+
+# ── Contract-level aggregation ────────────────────────────────────────────────
+
+def aggregate_contract_predictions(chunk_long_df: pd.DataFrame) -> pd.DataFrame:
+    """Max-probability rollup across chunks per (contract_title, clause_type).
+
+    Input DataFrame must have columns: contract_title, clause_type, score, chunk_index.
+    Returns DataFrame with columns: contract_title, clause_type, max_score, best_chunk_index.
+    """
+    agg = (
+        chunk_long_df
+        .sort_values("score", ascending=False)
+        .groupby(["contract_title", "clause_type"], sort=False)
+        .first()
+        .rename(columns={"score": "max_score", "chunk_index": "best_chunk_index"})
+        .reset_index()
+    )
+    return agg[["contract_title", "clause_type", "max_score", "best_chunk_index"]]
+
+
+def build_chunk_to_contract_map(chunk_examples: list[dict[str, Any]]) -> dict[int, str]:
+    """Map chunk list index → contract_title for tracing predictions back to contracts."""
+    return {i: ex["contract_title"] for i, ex in enumerate(chunk_examples)}
+
+
+# ── Convenience: prepare all splits ──────────────────────────────────────────
+
+def prepare_chunked_splits(
+    cuad_df: pd.DataFrame,
+    model_name: str = "bert-base-uncased",
+    max_length: int = 512,
+    stride: int = 128,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """End-to-end helper: build clause mappings, split contracts, tokenize, return all artifacts."""
+    tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
+    clause_to_id, id_to_clause = build_clause_mappings(cuad_df)
+    contract_records = build_contract_records(cuad_df)
+    train_records, val_records, test_records = split_contract_records(contract_records, seed=seed)
+    train_ex = build_chunk_examples(train_records, clause_to_id, tokenizer, max_length, stride)
+    val_ex   = build_chunk_examples(val_records,   clause_to_id, tokenizer, max_length, stride)
+    test_ex  = build_chunk_examples(test_records,  clause_to_id, tokenizer, max_length, stride)
+    return {
+        "tokenizer": tokenizer,
+        "clause_to_id": clause_to_id,
+        "id_to_clause": id_to_clause,
+        "train_records": train_records, "val_records": val_records, "test_records": test_records,
+        "train_examples": train_ex, "val_examples": val_ex, "test_examples": test_ex,
+        "train_dataset": MultiLabelChunkDataset(train_ex),
+        "val_dataset":   MultiLabelChunkDataset(val_ex),
+        "test_dataset":  MultiLabelChunkDataset(test_ex),
+    }
