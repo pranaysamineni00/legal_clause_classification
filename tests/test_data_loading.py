@@ -1,9 +1,4 @@
-import pandas as pd
-import pytest
-from unittest.mock import patch, MagicMock
-from data_loading import load_cuad
-
-def test_load_cuad_returns_dataframe_with_required_columns():
+def test_parse_cuad_json_returns_required_columns():
     mock_cuad = {
         "data": [
             {
@@ -24,11 +19,6 @@ def test_load_cuad_returns_dataframe_with_required_columns():
             }
         ]
     }
-    with patch("builtins.open"), patch("json.load", return_value=mock_cuad):
-        from pathlib import Path
-        with patch.object(Path, "exists", return_value=True), \
-             patch.object(Path, "open", MagicMock()):
-            pass
 
     # Direct construction test — call internal builder
     from data_loading import _parse_cuad_json

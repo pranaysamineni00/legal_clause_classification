@@ -9,6 +9,7 @@ from huggingface_hub import hf_hub_download
 
 
 def _parse_cuad_json(cuad: dict[str, Any]) -> pd.DataFrame:
+    """Convert raw CUAD SQuAD-format dict to a flat clause-level DataFrame."""
     rows = []
     for doc in cuad["data"]:
         for paragraph in doc["paragraphs"]:
