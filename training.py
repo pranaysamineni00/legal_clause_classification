@@ -182,12 +182,12 @@ def train_tfidf_lr(
     from sklearn.linear_model import LogisticRegression
     from sklearn.multioutput import MultiOutputClassifier
 
-    clause_names = [id_to_clause[i] for i in range(len(id_to_clause))]
     name_to_id = {v: k for k, v in id_to_clause.items()}
 
     def _build_contract_matrix(df: pd.DataFrame) -> tuple[list[str], np.ndarray]:
         texts, label_rows = [], []
         for title, group in df.groupby("contract_title"):
+            # All rows for a contract share the same full contract text; take first.
             texts.append(group["contract_text"].iloc[0])
             row = np.zeros(len(id_to_clause), dtype=float)
             for r in group.itertuples(index=False):
@@ -211,14 +211,19 @@ def train_tfidf_lr(
     # Collect class-1 probabilities; convert to log-odds for uniform interface with _sigmoid
     eps = 1e-7
     val_probs = np.column_stack([est.predict_proba(X_val)[:, 1] for est in clf.estimators_])
-    val_logits = np.log(
-        np.clip(val_probs, eps, 1 - eps) / (1 - np.clip(val_probs, eps, 1 - eps))
-    )
+    p = np.clip(val_probs, eps, 1 - eps)
+    val_logits = np.log(p / (1 - p))
 
     best_t, val_metrics = _tune_global_threshold(val_logits, val_labels)
 
     class _TfIdfPipeline:
-        """Wraps vectorizer + MultiOutputClassifier for inference."""
+        """Wraps vectorizer + MultiOutputClassifier for inference.
+
+        predict_proba returns raw probabilities in [0, 1] — NOT log-odds.
+        Convert to log-odds before passing to sigmoid-based evaluation if needed:
+            p = np.clip(pipeline.predict_proba(texts), 1e-7, 1-1e-7)
+            logits = np.log(p / (1 - p))
+        """
         def __init__(self, vec, model):
             self.vectorizer = vec
             self.clf = model
