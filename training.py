@@ -246,3 +246,60 @@ def train_tfidf_lr(
         val_logits=val_logits,
         val_labels=val_labels,
     )
+
+
+def train_bert_cuad(
+    train_dataset: MultiLabelChunkDataset,
+    val_dataset: MultiLabelChunkDataset,
+    train_examples: list[dict],
+    model_name: str,
+    tokenizer: Any,
+    id_to_clause: dict[int, str],
+    epochs: int = 3,
+    batch_size: int = 8,
+    learning_rate: float = 2e-5,
+    weight_decay: float = 0.01,
+    warmup_ratio: float = 0.1,
+    max_train_batches: int | None = None,
+    max_val_batches: int | None = None,
+    device: torch.device | None = None,
+    artifact_name: str = "BERT (CUAD)",
+) -> ModelArtifacts:
+    """Fine-tune a BERT-family model directly on CUAD multi-label chunks.
+
+    The artifact_name parameter lets Legal-BERT reuse this function with a
+    different name (see train_legal_bert_cuad in Task 11).
+    """
+    device = device or choose_device()
+
+    label2id = {v: k for k, v in id_to_clause.items()}
+    model = AutoModelForSequenceClassification.from_pretrained(
+        model_name,
+        num_labels=len(id_to_clause),
+        id2label=id_to_clause,
+        label2id=label2id,
+        problem_type="multi_label_classification",
+        ignore_mismatched_sizes=True,
+    ).to(device)
+
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    val_loader   = DataLoader(val_dataset,   batch_size=batch_size, shuffle=False)
+
+    model, history, best_t, metrics, val_logits, val_labels = _run_training_loop(
+        model, train_loader, val_loader, train_examples, device,
+        epochs, learning_rate, weight_decay, warmup_ratio,
+        max_train_batches, max_val_batches,
+    )
+
+    print(f"{artifact_name} → val micro_F1={metrics['micro_f1']:.4f}, threshold={best_t:.2f}")
+    return ModelArtifacts(
+        model_name=artifact_name,
+        model=model,
+        tokenizer=tokenizer,
+        best_threshold=best_t,
+        val_metrics=metrics,
+        history=history,
+        id_to_clause=id_to_clause,
+        val_logits=val_logits,
+        val_labels=val_labels,
+    )
