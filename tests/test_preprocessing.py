@@ -1,6 +1,6 @@
 import pandas as pd
 
-from preprocessing import filter_clauses
+from preprocessing import filter_clauses, build_chunk_examples, build_contract_records, split_contract_records
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -42,3 +42,44 @@ def test_filter_clauses_excluded_is_dict_with_counts():
     _, excluded = filter_clauses(df, min_positives=5)
     assert isinstance(excluded, dict)
     assert excluded["Rare Clause"] == 1
+
+
+def test_build_chunk_examples_labels_positive_chunk():
+    """A chunk overlapping a known answer span must have that clause labelled 1."""
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained("distilbert-base-uncased", use_fast=True)
+    clause_to_id = {"Governing Law": 0, "Non-Compete": 1}
+
+    records = [
+        {
+            "contract_title": "C1",
+            "contract_text": "This agreement is governed by the laws of New York.",
+            "clause_spans": {"Governing Law": [(18, 46)]},
+        }
+    ]
+    examples = build_chunk_examples(records, clause_to_id, tokenizer, max_length=64, stride=16)
+    assert len(examples) >= 1
+    # At least one chunk should have Governing Law = 1
+    governing_law_hits = [e for e in examples if e["labels"][0] == 1.0]
+    assert len(governing_law_hits) >= 1
+    # Non-Compete should be 0 everywhere
+    assert all(e["labels"][1] == 0.0 for e in examples)
+
+
+def test_split_contract_records_80_10_10():
+    from preprocessing import build_contract_records, split_contract_records
+
+    rows = []
+    for i in range(100):
+        rows.append({
+            "contract_title": f"C{i}", "clause_type": "Governing Law",
+            "contract_text": "text", "has_answer": True,
+            "answer_texts": ["t"], "answer_starts": [0], "answer_count": 1,
+        })
+    df = pd.DataFrame(rows)
+    records = build_contract_records(df)
+    train, val, test = split_contract_records(records, seed=42)
+    assert len(train) == 80
+    assert len(val) == 10
+    assert len(test) == 10

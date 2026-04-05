@@ -1,8 +1,16 @@
 from __future__ import annotations
 
+from collections import defaultdict
+from typing import Any
+
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import seaborn as sns
+import torch
+from sklearn.model_selection import train_test_split
+from torch.utils.data import Dataset
+from transformers import AutoTokenizer
 
 
 # ── Clause filtering ──────────────────────────────────────────────────────────
@@ -64,3 +72,136 @@ def plot_clause_frequency(cuad_df: pd.DataFrame, save_path: str | None = None) -
     else:
         plt.show()
     return summary
+
+
+# ── Clause mappings ───────────────────────────────────────────────────────────
+
+def build_clause_mappings(cuad_df: pd.DataFrame) -> tuple[dict[str, int], dict[int, str]]:
+    """Build bidirectional clause name ↔ integer ID mappings."""
+    clause_names = sorted(cuad_df["clause_type"].unique().tolist())
+    clause_to_id = {name: idx for idx, name in enumerate(clause_names)}
+    id_to_clause = {idx: name for name, idx in clause_to_id.items()}
+    return clause_to_id, id_to_clause
+
+
+# ── Contract record building ──────────────────────────────────────────────────
+
+def build_contract_records(cuad_df: pd.DataFrame) -> list[dict[str, Any]]:
+    """Aggregate clause answer spans per contract into a list of contract records."""
+    records: list[dict[str, Any]] = []
+    for contract_title, group in cuad_df.groupby("contract_title", sort=False):
+        contract_text = group["contract_text"].iloc[0]
+        clause_spans: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        for row in group.itertuples(index=False):
+            for answer_text, answer_start in zip(row.answer_texts, row.answer_starts):
+                answer_end = int(answer_start) + len(answer_text)
+                clause_spans[row.clause_type].append((int(answer_start), answer_end))
+        records.append({
+            "contract_title": contract_title,
+            "contract_text": contract_text,
+            "clause_spans": dict(clause_spans),
+        })
+    return records
+
+
+def split_contract_records(
+    contract_records: list[dict[str, Any]],
+    train_size: float = 0.8,
+    val_size: float = 0.1,
+    test_size: float = 0.1,
+    seed: int = 42,
+) -> tuple[list, list, list]:
+    """Split contract records into train/val/test sets at the contract level."""
+    if not np.isclose(train_size + val_size + test_size, 1.0):
+        raise ValueError("train_size + val_size + test_size must sum to 1.0")
+    titles = [r["contract_title"] for r in contract_records]
+    title_to_record = {r["contract_title"]: r for r in contract_records}
+    train_titles, temp_titles = train_test_split(titles, train_size=train_size, random_state=seed)
+    val_ratio = val_size / (val_size + test_size)
+    val_titles, test_titles = train_test_split(temp_titles, train_size=val_ratio, random_state=seed)
+    return (
+        [title_to_record[t] for t in train_titles],
+        [title_to_record[t] for t in val_titles],
+        [title_to_record[t] for t in test_titles],
+    )
+
+
+# ── Chunk examples ────────────────────────────────────────────────────────────
+
+def _span_overlaps_chunk(span_start: int, span_end: int, chunk_start: int, chunk_end: int) -> bool:
+    return max(span_start, chunk_start) < min(span_end, chunk_end)
+
+
+def build_chunk_examples(
+    contract_records: list[dict[str, Any]],
+    clause_to_id: dict[str, int],
+    tokenizer: Any,
+    max_length: int = 512,
+    stride: int = 128,
+) -> list[dict[str, Any]]:
+    """Tokenize contracts with sliding window and assign multi-label vectors per chunk."""
+    chunk_examples: list[dict[str, Any]] = []
+    num_labels = len(clause_to_id)
+
+    for record in contract_records:
+        contract_text = record["contract_text"]
+        chunked = tokenizer(
+            contract_text,
+            max_length=max_length,
+            stride=stride,
+            truncation=True,
+            padding="max_length",
+            return_overflowing_tokens=True,
+            return_offsets_mapping=True,
+        )
+        for chunk_index in range(len(chunked["input_ids"])):
+            offset_mapping = chunked["offset_mapping"][chunk_index]
+            valid_offsets = [(s, e) for s, e in offset_mapping if e > s]
+            if not valid_offsets:
+                continue
+            chunk_char_start = valid_offsets[0][0]
+            chunk_char_end = valid_offsets[-1][1]
+            labels = np.zeros(num_labels, dtype=np.float32)
+            for clause_name, spans in record["clause_spans"].items():
+                if clause_name not in clause_to_id:
+                    continue
+                clause_id = clause_to_id[clause_name]
+                if any(_span_overlaps_chunk(s, e, chunk_char_start, chunk_char_end) for s, e in spans):
+                    labels[clause_id] = 1.0
+            chunk_example: dict[str, Any] = {
+                "contract_title": record["contract_title"],
+                "chunk_index": chunk_index,
+                "chunk_char_start": chunk_char_start,
+                "chunk_char_end": chunk_char_end,
+                "chunk_text": contract_text[chunk_char_start:chunk_char_end],
+                "input_ids": chunked["input_ids"][chunk_index],
+                "attention_mask": chunked["attention_mask"][chunk_index],
+                "labels": labels.tolist(),
+            }
+            if "token_type_ids" in chunked:
+                chunk_example["token_type_ids"] = chunked["token_type_ids"][chunk_index]
+            chunk_examples.append(chunk_example)
+    return chunk_examples
+
+
+# ── Dataset class ─────────────────────────────────────────────────────────────
+
+class MultiLabelChunkDataset(Dataset):
+    """PyTorch Dataset wrapping a list of chunk examples."""
+
+    def __init__(self, chunk_examples: list[dict[str, Any]]) -> None:
+        self.chunk_examples = chunk_examples
+
+    def __len__(self) -> int:
+        return len(self.chunk_examples)
+
+    def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+        ex = self.chunk_examples[index]
+        item = {
+            "input_ids": torch.tensor(ex["input_ids"], dtype=torch.long),
+            "attention_mask": torch.tensor(ex["attention_mask"], dtype=torch.long),
+            "labels": torch.tensor(ex["labels"], dtype=torch.float32),
+        }
+        if "token_type_ids" in ex:
+            item["token_type_ids"] = torch.tensor(ex["token_type_ids"], dtype=torch.long)
+        return item
