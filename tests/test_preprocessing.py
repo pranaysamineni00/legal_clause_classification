@@ -1,3 +1,4 @@
+import pytest
 import pandas as pd
 
 from preprocessing import filter_clauses, build_chunk_examples, build_contract_records, split_contract_records
@@ -68,8 +69,6 @@ def test_build_chunk_examples_labels_positive_chunk():
 
 
 def test_split_contract_records_80_10_10():
-    from preprocessing import build_contract_records, split_contract_records
-
     rows = []
     for i in range(100):
         rows.append({
@@ -83,3 +82,9 @@ def test_split_contract_records_80_10_10():
     assert len(train) == 80
     assert len(val) == 10
     assert len(test) == 10
+
+
+def test_split_contract_records_raises_on_bad_sizes():
+    from preprocessing import split_contract_records
+    with pytest.raises(ValueError):
+        split_contract_records([], train_size=0.8, val_size=0.1, test_size=0.5)

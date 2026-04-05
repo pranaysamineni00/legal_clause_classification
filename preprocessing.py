@@ -3,10 +3,8 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import seaborn as sns
 import torch
 from sklearn.model_selection import train_test_split
 from torch.utils.data import Dataset
@@ -53,6 +51,8 @@ def filter_clauses(
 
 def plot_clause_frequency(cuad_df: pd.DataFrame, save_path: str | None = None) -> pd.DataFrame:
     """Bar chart: positive rate per clause type, sorted descending."""
+    import matplotlib.pyplot as plt
+    import seaborn as sns
     summary = (
         cuad_df.groupby("clause_type")["has_answer"]
         .agg(positive_rate="mean", positive_count="sum", total="count")
