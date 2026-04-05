@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from evaluation import compute_per_clause_metrics, tune_per_clause_thresholds
 
 
 def test_precision_at_recall_threshold_basic():
@@ -43,3 +44,30 @@ def test_compute_aggregate_metrics_shapes():
     for key in ("macro_f1", "micro_f1", "micro_precision", "micro_recall"):
         assert key in metrics
         assert 0.0 <= metrics[key] <= 1.0
+
+
+def test_compute_per_clause_metrics_columns():
+    rng = np.random.default_rng(2)
+    logits = rng.normal(size=(80, 3))
+    labels = rng.integers(0, 2, size=(80, 3)).astype(float)
+    # Ensure at least one positive per clause
+    labels[:10, :] = 1.0
+    id_to_clause = {0: "Governing Law", 1: "Non-Compete", 2: "Indemnification"}
+    n_positives = {0: 20, 1: 15, 2: 10}
+    thresholds = tune_per_clause_thresholds(logits, labels, id_to_clause)
+    df = compute_per_clause_metrics(logits, labels, thresholds, id_to_clause, n_positives)
+    required = {"clause_type", "precision", "recall", "f1",
+                "precision_at_80_recall", "aupr", "n_positive_train", "threshold"}
+    assert required.issubset(set(df.columns))
+    assert len(df) == 3
+
+
+def test_per_clause_aupr_in_range():
+    rng = np.random.default_rng(3)
+    logits = rng.normal(size=(60, 2))
+    labels = rng.integers(0, 2, size=(60, 2)).astype(float)
+    labels[:5, :] = 1.0
+    id_to_clause = {0: "A", 1: "B"}
+    thresholds = tune_per_clause_thresholds(logits, labels, id_to_clause)
+    df = compute_per_clause_metrics(logits, labels, thresholds, id_to_clause, {0: 10, 1: 8})
+    assert (df["aupr"] >= 0.0).all() and (df["aupr"] <= 1.0).all()
