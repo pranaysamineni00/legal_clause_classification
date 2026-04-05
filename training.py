@@ -114,6 +114,9 @@ def _run_training_loop(
     # reduction="none" so we can apply per-sample weights manually
     loss_fn = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight, reduction="none")
 
+    if epochs < 1:
+        raise ValueError(f"epochs must be >= 1, got {epochs}")
+
     best_state: dict | None = None
     best_t = 0.5
     best_metrics: dict[str, float] = {"micro_f1": -1.0}
@@ -124,6 +127,7 @@ def _run_training_loop(
     for epoch in range(1, epochs + 1):
         model.train()
         total_loss, seen = 0.0, 0
+        sample_offset = 0  # tracks position in sample_weights across batches
 
         for bi, batch in enumerate(train_loader):
             if max_train_batches is not None and bi >= max_train_batches:
@@ -134,9 +138,8 @@ def _run_training_loop(
             logits = model(**inputs).logits
 
             # per-sample loss weighting: down-weight all-negative chunks
-            batch_start = bi * train_loader.batch_size
-            batch_end = batch_start + labels.shape[0]
-            batch_sw = sample_weights[batch_start:batch_end].to(device)
+            batch_size_actual = labels.shape[0]
+            batch_sw = sample_weights[sample_offset:sample_offset + batch_size_actual].to(device)
             loss = (loss_fn(logits, labels).mean(dim=1) * batch_sw).mean()
 
             loss.backward()
@@ -144,6 +147,7 @@ def _run_training_loop(
             scheduler.step()
             total_loss += float(loss.item())
             seen += 1
+            sample_offset += batch_size_actual
 
         val_logits, val_labels = collect_logits_and_labels(model, val_loader, device, max_val_batches)
         t, metrics = _tune_global_threshold(val_logits, val_labels)
