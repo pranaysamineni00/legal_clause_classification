@@ -329,7 +329,6 @@ def train_bert_ledgar_cuad(
     and fine-tunes on CUAD using the shared _run_training_loop.
     """
     from torch.utils.data import Dataset as TorchDataset, DataLoader as TorchDataLoader
-    from transformers import AutoTokenizer as AT
 
     device = device or choose_device()
 
@@ -338,13 +337,12 @@ def train_bert_ledgar_cuad(
     ledgar_train = ledgar_dataset["train"]
     n_ledgar_labels = ledgar_train.features["label"].num_classes
 
-    ledgar_tokenizer = AT.from_pretrained(model_name, use_fast=True)
     ledgar_model = AutoModelForSequenceClassification.from_pretrained(
         model_name, num_labels=n_ledgar_labels,
     ).to(device)
 
     def _tokenize_ledgar(batch: dict) -> dict:
-        return ledgar_tokenizer(
+        return tokenizer(
             batch["text"], truncation=True, padding="max_length", max_length=512
         )
 
@@ -367,7 +365,7 @@ def train_bert_ledgar_cuad(
     ledgar_loader = TorchDataLoader(
         _LedgarDataset(ledgar_tok), batch_size=batch_size, shuffle=True
     )
-    optimizer_p1 = torch.optim.AdamW(ledgar_model.parameters(), lr=learning_rate)
+    optimizer_p1 = torch.optim.AdamW(ledgar_model.parameters(), lr=learning_rate, weight_decay=0.01)
     ce_loss = torch.nn.CrossEntropyLoss()
 
     for epoch in range(1, ledgar_epochs + 1):
@@ -389,11 +387,15 @@ def train_bert_ledgar_cuad(
 
     # ── Phase 2: transfer backbone to CUAD ───────────────────────────────────
     print("Phase 2: transferring backbone to CUAD multi-label task...")
-    # Extract backbone weights: everything except classifier / pre_classifier heads
+    # Extract backbone weights before freeing the LEDGAR model to save VRAM
     backbone_state = {
         k: v for k, v in ledgar_model.state_dict().items()
         if not k.startswith("classifier") and not k.startswith("pre_classifier")
     }
+
+    del ledgar_model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     label2id = {v: k for k, v in id_to_clause.items()}
     cuad_model = AutoModelForSequenceClassification.from_pretrained(
@@ -414,8 +416,12 @@ def train_bert_ledgar_cuad(
 
     model, history, best_t, metrics, val_logits, val_labels = _run_training_loop(
         cuad_model, train_loader, val_loader, train_examples, device,
-        cuad_epochs, learning_rate, 0.01, 0.1,
-        cuad_max_train_batches, cuad_max_val_batches,
+        epochs=cuad_epochs,
+        learning_rate=learning_rate,
+        weight_decay=0.01,
+        warmup_ratio=0.1,
+        max_train_batches=cuad_max_train_batches,
+        max_val_batches=cuad_max_val_batches,
     )
 
     print(f"BERT (LEDGAR→CUAD) → val micro_F1={metrics['micro_f1']:.4f}, threshold={best_t:.2f}")
