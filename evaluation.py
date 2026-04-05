@@ -186,6 +186,9 @@ def plot_model_comparison(
     save_path: str | None = None,
 ) -> None:
     """Grouped bar chart: all models x clause types for a given metric column."""
+    if not results:
+        raise ValueError("results dict is empty — nothing to plot")
+
     import matplotlib.pyplot as plt
 
     model_names = list(results.keys())

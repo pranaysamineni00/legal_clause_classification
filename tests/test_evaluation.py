@@ -71,3 +71,15 @@ def test_per_clause_aupr_in_range():
     thresholds = tune_per_clause_thresholds(logits, labels, id_to_clause)
     df = compute_per_clause_metrics(logits, labels, thresholds, id_to_clause, {0: 10, 1: 8})
     assert (df["aupr"] >= 0.0).all() and (df["aupr"] <= 1.0).all()
+
+
+def test_per_clause_aupr_zero_when_no_positives():
+    """Clause with no positive examples must return aupr=0.0."""
+    logits = np.zeros((20, 2))
+    labels = np.zeros((20, 2))  # clause 0 has no positives at all
+    labels[:, 1] = 1.0          # clause 1 has all positives
+    id_to_clause = {0: "Empty", 1: "Full"}
+    thresholds = {"Empty": 0.5, "Full": 0.5}
+    df = compute_per_clause_metrics(logits, labels, thresholds, id_to_clause, {0: 0, 1: 20})
+    empty_row = df[df["clause_type"] == "Empty"]
+    assert float(empty_row["aupr"].iloc[0]) == pytest.approx(0.0)
