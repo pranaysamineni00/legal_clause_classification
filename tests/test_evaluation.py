@@ -13,11 +13,11 @@ def test_precision_at_recall_threshold_basic():
 
 def test_precision_at_recall_threshold_returns_zero_when_unreachable():
     from evaluation import precision_at_recall_threshold
-    # All scores identical — recall can be achieved, but precision depends on class balance
-    y_true  = np.array([1, 1, 1, 1, 1])
-    y_score = np.array([0.1, 0.1, 0.1, 0.1, 0.1])
+    # y_true has no positives at all — function must return 0.0
+    y_true  = np.array([0, 0, 0, 0, 0])
+    y_score = np.array([0.9, 0.8, 0.7, 0.6, 0.5])
     p = precision_at_recall_threshold(y_true, y_score, recall_target=0.80)
-    assert 0.0 <= p <= 1.0
+    assert p == pytest.approx(0.0)
 
 
 def test_tune_per_clause_thresholds_returns_dict_of_floats():
