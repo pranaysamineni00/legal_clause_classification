@@ -220,7 +220,7 @@ def compute_sample_weights(
     """
     weights = []
     for ex in chunk_examples:
-        is_all_negative = all(l == 0.0 for l in ex["labels"])
+        is_all_negative = all(label_val == 0.0 for label_val in ex["labels"])
         weights.append(negative_weight if is_all_negative else 1.0)
     return weights
 
@@ -270,7 +270,11 @@ def prepare_chunked_splits(
     stride: int = 128,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """End-to-end helper: build clause mappings, split contracts, tokenize, return all artifacts."""
+    """End-to-end helper: build clause mappings, split contracts, tokenize, return all artifacts.
+
+    Note: call filter_clauses(cuad_df) before passing in if you want to exclude
+    low-frequency clause types. This function uses whatever clause types are present in cuad_df.
+    """
     tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
     clause_to_id, id_to_clause = build_clause_mappings(cuad_df)
     contract_records = build_contract_records(cuad_df)
@@ -278,6 +282,8 @@ def prepare_chunked_splits(
     train_ex = build_chunk_examples(train_records, clause_to_id, tokenizer, max_length, stride)
     val_ex   = build_chunk_examples(val_records,   clause_to_id, tokenizer, max_length, stride)
     test_ex  = build_chunk_examples(test_records,  clause_to_id, tokenizer, max_length, stride)
+    train_sample_weights = compute_sample_weights(train_ex)
+    pos_weight_tensor = compute_pos_weight(train_ex)
     return {
         "tokenizer": tokenizer,
         "clause_to_id": clause_to_id,
@@ -287,4 +293,6 @@ def prepare_chunked_splits(
         "train_dataset": MultiLabelChunkDataset(train_ex),
         "val_dataset":   MultiLabelChunkDataset(val_ex),
         "test_dataset":  MultiLabelChunkDataset(test_ex),
+        "train_sample_weights": train_sample_weights,
+        "pos_weight": pos_weight_tensor,
     }

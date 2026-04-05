@@ -1,7 +1,7 @@
 import pytest
 import pandas as pd
 
-from preprocessing import filter_clauses, build_chunk_examples, build_contract_records, split_contract_records, compute_sample_weights, compute_pos_weight, aggregate_contract_predictions
+from preprocessing import filter_clauses, build_chunk_examples, build_contract_records, split_contract_records, compute_sample_weights, compute_pos_weight, aggregate_contract_predictions, build_chunk_to_contract_map
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -127,3 +127,16 @@ def test_aggregate_contract_predictions_takes_max():
     result = aggregate_contract_predictions(chunk_df)
     assert result.loc[result["clause_type"] == "Governing Law", "max_score"].iloc[0] == pytest.approx(0.9)
     assert result.loc[result["clause_type"] == "Non-Compete",   "max_score"].iloc[0] == pytest.approx(0.2)
+
+
+def test_build_chunk_to_contract_map_maps_index_to_title():
+    examples = [
+        {"contract_title": "ContractA", "labels": [1.0]},
+        {"contract_title": "ContractA", "labels": [0.0]},
+        {"contract_title": "ContractB", "labels": [1.0]},
+    ]
+    mapping = build_chunk_to_contract_map(examples)
+    assert mapping[0] == "ContractA"
+    assert mapping[1] == "ContractA"
+    assert mapping[2] == "ContractB"
+    assert len(mapping) == 3
