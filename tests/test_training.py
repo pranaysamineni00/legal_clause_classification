@@ -152,3 +152,38 @@ def test_train_bert_ledgar_cuad_smoke():
     assert isinstance(artifacts, ModelArtifacts)
     assert artifacts.model_name == "BERT (LEDGAR→CUAD)"
     assert artifacts.val_logits.shape[1] == 2
+
+
+def test_train_legal_bert_cuad_smoke():
+    from training import train_bert_cuad
+    from preprocessing import prepare_chunked_splits
+    import pandas as pd
+    rows = []
+    for i in range(30):
+        rows.append({"contract_title": f"C{i}", "clause_type": "Governing Law",
+                     "contract_text": f"legal text {i}", "has_answer": i%2==0,
+                     "answer_texts": ["legal"] if i%2==0 else [],
+                     "answer_starts": [0] if i%2==0 else [], "answer_count": 1 if i%2==0 else 0})
+    df = pd.DataFrame(rows)
+    splits = prepare_chunked_splits(df, model_name="distilbert-base-uncased",
+                                    max_length=64, stride=16, seed=42)
+    # Use distilbert as stand-in for legal-bert in smoke test
+    artifacts = train_bert_cuad(
+        splits["train_dataset"], splits["val_dataset"], splits["train_examples"],
+        "distilbert-base-uncased", splits["tokenizer"], splits["id_to_clause"],
+        epochs=1, batch_size=4, max_train_batches=2, max_val_batches=2,
+        artifact_name="Legal-BERT (CUAD)",
+    )
+    assert artifacts.model_name == "Legal-BERT (CUAD)"
+
+
+def test_init_longformer_from_legal_bert_weight_shapes():
+    from training import init_longformer_from_legal_bert
+    # Uses distilbert-base-uncased as a stand-in to avoid downloading large models in tests
+    # Just verify the function runs and returns a model with correct output size
+    model = init_longformer_from_legal_bert(
+        num_labels=3,
+        legal_bert_name="distilbert-base-uncased",
+        longformer_name="allenai/longformer-base-4096",
+    )
+    assert model.config.num_labels == 3

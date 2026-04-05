@@ -436,3 +436,185 @@ def train_bert_ledgar_cuad(
         val_logits=val_logits,
         val_labels=val_labels,
     )
+
+
+def train_legal_bert_cuad(
+    train_dataset: MultiLabelChunkDataset,
+    val_dataset: MultiLabelChunkDataset,
+    train_examples: list[dict],
+    tokenizer: Any,
+    id_to_clause: dict[int, str],
+    model_name: str = "nlpaueb/legal-bert-base-uncased",
+    epochs: int = 3,
+    batch_size: int = 8,
+    learning_rate: float = 2e-5,
+    max_train_batches: int | None = None,
+    max_val_batches: int | None = None,
+    device: torch.device | None = None,
+) -> ModelArtifacts:
+    """Fine-tune Legal-BERT on CUAD (reuses train_bert_cuad with fixed artifact name)."""
+    return train_bert_cuad(
+        train_dataset, val_dataset, train_examples,
+        model_name, tokenizer, id_to_clause,
+        epochs=epochs, batch_size=batch_size, learning_rate=learning_rate,
+        max_train_batches=max_train_batches, max_val_batches=max_val_batches,
+        device=device, artifact_name="Legal-BERT (CUAD)",
+    )
+
+
+def init_longformer_from_legal_bert(
+    num_labels: int,
+    legal_bert_name: str = "nlpaueb/legal-bert-base-uncased",
+    longformer_name: str = "allenai/longformer-base-4096",
+) -> Any:
+    """Initialise a LongformerForSequenceClassification with Legal-BERT backbone weights.
+
+    Follows Mamakas et al. 2022:
+    - Shared encoder layer weights copied by name
+    - Position embeddings tiled from 512 → 4096
+    - Global attention projections initialised from BERT attention weights
+    """
+    from transformers import AutoModel, LongformerForSequenceClassification, LongformerConfig
+
+    print(f"Loading Legal-BERT backbone from {legal_bert_name}...")
+    bert_model = AutoModel.from_pretrained(legal_bert_name)
+    bert_state = bert_model.state_dict()
+
+    print(f"Loading Longformer config from {longformer_name}...")
+    lf_config = LongformerConfig.from_pretrained(longformer_name)
+    lf_config.num_labels = num_labels
+    lf_config.problem_type = "multi_label_classification"
+
+    print("Initialising Longformer with Longformer-base-4096 weights...")
+    lf_model = LongformerForSequenceClassification.from_pretrained(
+        longformer_name, config=lf_config, ignore_mismatched_sizes=True
+    )
+    lf_state = lf_model.state_dict()
+    new_state: dict[str, torch.Tensor] = {}
+
+    for lf_key in lf_state:
+        # Map longformer key → bert key (strip "longformer." prefix → "")
+        bert_key = lf_key.replace("longformer.", "")
+
+        if "position_embeddings" in lf_key:
+            # Extend 512 positions → 4096 by tiling
+            bert_pos_key = "embeddings.position_embeddings.weight"
+            if bert_pos_key in bert_state:
+                bert_pos = bert_state[bert_pos_key]           # [512, 768]
+                target_size = lf_state[lf_key].shape[0]       # typically 4098
+                repeats = (target_size // bert_pos.shape[0]) + 1
+                extended = bert_pos.repeat(repeats, 1)[:target_size]
+                new_state[lf_key] = extended
+                continue
+            new_state[lf_key] = lf_state[lf_key]
+
+        elif "query_global" in lf_key or "key_global" in lf_key or "value_global" in lf_key:
+            # Global attention projections: initialise from BERT's attention weights
+            base = lf_key.replace("query_global", "query").replace("key_global", "key").replace("value_global", "value")
+            bert_equiv = base.replace("longformer.", "")
+            if bert_equiv in bert_state and bert_state[bert_equiv].shape == lf_state[lf_key].shape:
+                new_state[lf_key] = bert_state[bert_equiv].clone()
+            else:
+                new_state[lf_key] = lf_state[lf_key]
+
+        elif bert_key in bert_state and bert_state[bert_key].shape == lf_state[lf_key].shape:
+            new_state[lf_key] = bert_state[bert_key]
+
+        else:
+            new_state[lf_key] = lf_state[lf_key]
+
+    lf_model.load_state_dict(new_state)
+    transferred = sum(1 for k in lf_state if new_state[k] is not lf_state[k])
+    print(f"Transferred {transferred}/{len(lf_state)} weight tensors from Legal-BERT to Longformer.")
+    return lf_model
+
+
+def train_longformer_cuad(
+    train_dataset: MultiLabelChunkDataset,
+    val_dataset: MultiLabelChunkDataset,
+    train_examples: list[dict],
+    tokenizer: Any,
+    id_to_clause: dict[int, str],
+    model_name: str = "allenai/longformer-base-4096",
+    epochs: int = 3,
+    batch_size: int = 4,
+    learning_rate: float = 2e-5,
+    max_train_batches: int | None = None,
+    max_val_batches: int | None = None,
+    device: torch.device | None = None,
+) -> ModelArtifacts:
+    """Fine-tune Longformer-base-4096 on CUAD multi-label chunks."""
+    device = device or choose_device()
+    label2id = {v: k for k, v in id_to_clause.items()}
+    model = AutoModelForSequenceClassification.from_pretrained(
+        model_name,
+        num_labels=len(id_to_clause),
+        id2label=id_to_clause,
+        label2id=label2id,
+        problem_type="multi_label_classification",
+        ignore_mismatched_sizes=True,
+    ).to(device)
+
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    val_loader   = DataLoader(val_dataset,   batch_size=batch_size, shuffle=False)
+
+    model, history, best_t, metrics, val_logits, val_labels = _run_training_loop(
+        model, train_loader, val_loader, train_examples, device,
+        epochs=epochs,
+        learning_rate=learning_rate,
+        weight_decay=0.01,
+        warmup_ratio=0.1,
+        max_train_batches=max_train_batches,
+        max_val_batches=max_val_batches,
+    )
+    print(f"Longformer (CUAD) → val micro_F1={metrics['micro_f1']:.4f}, threshold={best_t:.2f}")
+    return ModelArtifacts(
+        model_name="Longformer (CUAD)",
+        model=model, tokenizer=tokenizer,
+        best_threshold=best_t, val_metrics=metrics, history=history,
+        id_to_clause=id_to_clause, val_logits=val_logits, val_labels=val_labels,
+    )
+
+
+def train_legalbert_longformer_cuad(
+    train_dataset: MultiLabelChunkDataset,
+    val_dataset: MultiLabelChunkDataset,
+    train_examples: list[dict],
+    tokenizer: Any,
+    id_to_clause: dict[int, str],
+    legal_bert_name: str = "nlpaueb/legal-bert-base-uncased",
+    longformer_name: str = "allenai/longformer-base-4096",
+    epochs: int = 3,
+    batch_size: int = 4,
+    learning_rate: float = 2e-5,
+    max_train_batches: int | None = None,
+    max_val_batches: int | None = None,
+    device: torch.device | None = None,
+) -> ModelArtifacts:
+    """Legal-BERT warm-started Longformer fine-tuned on CUAD (Mamakas et al. 2022)."""
+    device = device or choose_device()
+    model = init_longformer_from_legal_bert(
+        num_labels=len(id_to_clause),
+        legal_bert_name=legal_bert_name,
+        longformer_name=longformer_name,
+    ).to(device)
+
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    val_loader   = DataLoader(val_dataset,   batch_size=batch_size, shuffle=False)
+
+    model, history, best_t, metrics, val_logits, val_labels = _run_training_loop(
+        model, train_loader, val_loader, train_examples, device,
+        epochs=epochs,
+        learning_rate=learning_rate,
+        weight_decay=0.01,
+        warmup_ratio=0.1,
+        max_train_batches=max_train_batches,
+        max_val_batches=max_val_batches,
+    )
+    print(f"Legal-BERT→Longformer → val micro_F1={metrics['micro_f1']:.4f}, threshold={best_t:.2f}")
+    return ModelArtifacts(
+        model_name="Legal-BERT→Longformer (CUAD)",
+        model=model, tokenizer=tokenizer,
+        best_threshold=best_t, val_metrics=metrics, history=history,
+        id_to_clause=id_to_clause, val_logits=val_logits, val_labels=val_labels,
+    )
