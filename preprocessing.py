@@ -1,10 +1,6 @@
 from __future__ import annotations
 
-from collections import defaultdict
-from typing import Any
-
 import matplotlib.pyplot as plt
-import numpy as np
 import pandas as pd
 import seaborn as sns
 
@@ -65,5 +61,6 @@ def plot_clause_frequency(cuad_df: pd.DataFrame, save_path: str | None = None) -
     plt.tight_layout()
     if save_path:
         fig.savefig(save_path, dpi=150, bbox_inches="tight")
-    plt.show()
+    else:
+        plt.show()
     return summary
