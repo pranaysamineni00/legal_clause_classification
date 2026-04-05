@@ -165,3 +165,79 @@ def _run_training_loop(
         model.load_state_dict(best_state)
 
     return model, pd.DataFrame(history_rows), best_t, best_metrics, best_val_logits, best_val_labels
+
+
+def train_tfidf_lr(
+    train_df: pd.DataFrame,
+    val_df: pd.DataFrame,
+    id_to_clause: dict[int, str],
+) -> ModelArtifacts:
+    """TF-IDF + multi-output Logistic Regression baseline (contract-level, not chunk-level).
+
+    Uses full contract text per contract (one row per contract after groupby).
+    Returns ModelArtifacts with logits stored as log-odds for compatibility
+    with sigmoid-based evaluation functions.
+    """
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.multioutput import MultiOutputClassifier
+
+    clause_names = [id_to_clause[i] for i in range(len(id_to_clause))]
+    name_to_id = {v: k for k, v in id_to_clause.items()}
+
+    def _build_contract_matrix(df: pd.DataFrame) -> tuple[list[str], np.ndarray]:
+        texts, label_rows = [], []
+        for title, group in df.groupby("contract_title"):
+            texts.append(group["contract_text"].iloc[0])
+            row = np.zeros(len(id_to_clause), dtype=float)
+            for r in group.itertuples(index=False):
+                if r.has_answer and r.clause_type in name_to_id:
+                    row[name_to_id[r.clause_type]] = 1.0
+            label_rows.append(row)
+        return texts, np.array(label_rows)
+
+    train_texts, train_labels = _build_contract_matrix(train_df)
+    val_texts,   val_labels   = _build_contract_matrix(val_df)
+
+    vectorizer = TfidfVectorizer(max_features=50_000, ngram_range=(1, 2), sublinear_tf=True)
+    X_train = vectorizer.fit_transform(train_texts)
+    X_val   = vectorizer.transform(val_texts)
+
+    clf = MultiOutputClassifier(
+        LogisticRegression(class_weight="balanced", max_iter=1000, C=1.0, solver="lbfgs")
+    )
+    clf.fit(X_train, train_labels)
+
+    # Collect class-1 probabilities; convert to log-odds for uniform interface with _sigmoid
+    eps = 1e-7
+    val_probs = np.column_stack([est.predict_proba(X_val)[:, 1] for est in clf.estimators_])
+    val_logits = np.log(
+        np.clip(val_probs, eps, 1 - eps) / (1 - np.clip(val_probs, eps, 1 - eps))
+    )
+
+    best_t, val_metrics = _tune_global_threshold(val_logits, val_labels)
+
+    class _TfIdfPipeline:
+        """Wraps vectorizer + MultiOutputClassifier for inference."""
+        def __init__(self, vec, model):
+            self.vectorizer = vec
+            self.clf = model
+
+        def predict_proba(self, texts: list[str]) -> np.ndarray:
+            X = self.vectorizer.transform(texts)
+            return np.column_stack([e.predict_proba(X)[:, 1] for e in self.clf.estimators_])
+
+    pipeline = _TfIdfPipeline(vectorizer, clf)
+
+    print(f"TF-IDF + LR → val micro_F1={val_metrics['micro_f1']:.4f}, threshold={best_t:.2f}")
+    return ModelArtifacts(
+        model_name="TF-IDF + LR",
+        model=pipeline,
+        tokenizer=None,
+        best_threshold=best_t,
+        val_metrics=val_metrics,
+        history=pd.DataFrame(),
+        id_to_clause=id_to_clause,
+        val_logits=val_logits,
+        val_labels=val_labels,
+    )
