@@ -180,7 +180,7 @@ def train_tfidf_lr(
     """
     from sklearn.feature_extraction.text import TfidfVectorizer
     from sklearn.linear_model import LogisticRegression
-    from sklearn.multioutput import MultiOutputClassifier
+    from sklearn.dummy import DummyClassifier
 
     name_to_id = {v: k for k, v in id_to_clause.items()}
 
@@ -203,36 +203,51 @@ def train_tfidf_lr(
     X_train = vectorizer.fit_transform(train_texts)
     X_val   = vectorizer.transform(val_texts)
 
-    clf = MultiOutputClassifier(
-        LogisticRegression(class_weight="balanced", max_iter=1000, C=1.0, solver="lbfgs")
-    )
-    clf.fit(X_train, train_labels)
+    # Fit a per-label classifier. Labels with only one class in the training split
+    # (all-positive or all-negative) cannot be fit by LR — use DummyClassifier instead.
+    estimators = []
+    for i in range(train_labels.shape[1]):
+        col = train_labels[:, i]
+        if len(np.unique(col)) < 2:
+            est = DummyClassifier(strategy="most_frequent")
+        else:
+            est = LogisticRegression(class_weight="balanced", max_iter=1000, C=1.0, solver="lbfgs")
+        est.fit(X_train, col)
+        estimators.append(est)
+
+    def _proba_col(est, X):
+        """Return class-1 probability; DummyClassifier may only have one class."""
+        proba = est.predict_proba(X)
+        if len(est.classes_) == 1:
+            # Only one class seen — return constant 1.0 if that class is 1, else 0.0
+            return np.full(X.shape[0], float(est.classes_[0]))
+        return proba[:, 1]
 
     # Collect class-1 probabilities; convert to log-odds for uniform interface with _sigmoid
     eps = 1e-7
-    val_probs = np.column_stack([est.predict_proba(X_val)[:, 1] for est in clf.estimators_])
+    val_probs = np.column_stack([_proba_col(est, X_val) for est in estimators])
     p = np.clip(val_probs, eps, 1 - eps)
     val_logits = np.log(p / (1 - p))
 
     best_t, val_metrics = _tune_global_threshold(val_logits, val_labels)
 
     class _TfIdfPipeline:
-        """Wraps vectorizer + MultiOutputClassifier for inference.
+        """Wraps vectorizer + per-label estimators for inference.
 
         predict_proba returns raw probabilities in [0, 1] — NOT log-odds.
         Convert to log-odds before passing to sigmoid-based evaluation if needed:
             p = np.clip(pipeline.predict_proba(texts), 1e-7, 1-1e-7)
             logits = np.log(p / (1 - p))
         """
-        def __init__(self, vec, model):
+        def __init__(self, vec, ests):
             self.vectorizer = vec
-            self.clf = model
+            self.estimators_ = ests
 
         def predict_proba(self, texts: list[str]) -> np.ndarray:
             X = self.vectorizer.transform(texts)
-            return np.column_stack([e.predict_proba(X)[:, 1] for e in self.clf.estimators_])
+            return np.column_stack([_proba_col(e, X) for e in self.estimators_])
 
-    pipeline = _TfIdfPipeline(vectorizer, clf)
+    pipeline = _TfIdfPipeline(vectorizer, estimators)
 
     print(f"TF-IDF + LR → val micro_F1={val_metrics['micro_f1']:.4f}, threshold={best_t:.2f}")
     return ModelArtifacts(
